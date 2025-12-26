@@ -1,0 +1,300 @@
+---
+title: "Clean Data"
+format: html
+editor: source
+---
+
+```{r}
+library(tidyverse)
+library(here)
+library(sf)
+library(mapview)
+library(purrr)
+library(gganimate)
+```
+
+Explore the data
+```{r}
+activities <- read_csv(here::here("data/activities.csv"))
+
+kan_25 <- activities %>% 
+  separate(`Activity Date`, c("month_day", "year", "time"), sep = ", ") %>% 
+  filter(year == "2025", 
+         `Activity Type` == "Walk") %>% 
+  dplyr::select(activity_id = `Activity ID`,
+                month_day,
+                year,
+                time,
+                activity_name = `Activity Name`,
+                time_seconds = `Elapsed Time...6`,
+                distance = `Distance...7`,
+                max_speed = `Max Speed`,
+                avg_speed = `Average Speed`,
+                ele_gain = `Elevation Gain`,
+                ele_loss = `Elevation Loss`,
+                ele_low = `Elevation Low`,
+                ele_high = `Elevation High`,
+                max_grade = `Max Grade`,
+                temp_C = `Weather Temperature`,
+                humidity = Humidity,
+                wind_speed = `Wind Speed`,
+                wind_gust = `Wind Gust`) %>% 
+    mutate(activity_id = as.character(activity_id))
+```
+use this filtered one to pull the activity number of the gpx?
+fix that one time that is way too long i must have foregotten to turn off
+
+
+Explore the gpx files
+```{r}
+st_layers(here::here("data/activities/13367334938.gpx"))
+tracks <- st_read(here::here("data/activities/13367334938.gpx"), layer = "tracks")
+mapview(tracks)
+```
+
+```{r}
+
+combined_tracks <- map_dfr(kan_25$activity_id, function(id) {
+  
+  # Construct the file path
+  file_path <- here::here("data", "activities", paste0(id, ".gpx"))
+  
+  # Check if the file actually exists before trying to read it
+  if (file.exists(file_path)) {
+    # Read the 'tracks' layer
+    track_data <- st_read(file_path, layer = "tracks", quiet = TRUE)
+    
+    # Add the activity_id back into the data so we can join on it
+    track_data <- track_data %>% 
+      mutate(activity_id = as.character(id))
+    
+    return(track_data)
+  } else {
+    message(paste("File missing for ID:", id))
+    return(NULL)
+  }
+})
+
+kan_25_sf <- combined_tracks %>%
+  left_join(kan_25, by = "activity_id") %>% 
+  dplyr::select(-(2:11), -name) %>% 
+  filter(activity_name != "Castles Beach Walk",
+         activity_id != "15257571303")
+
+mapview(kan_25_sf)
+```
+
+Make the viz
+test 1
+```{r}
+
+activity_summary <- kan_25_sf %>%
+  st_drop_geometry() %>%
+  mutate(date = ymd(paste(year, month_day)),
+    distance_num = as.numeric(distance),
+    week = week(date),
+    weekday = wday(date, label = TRUE, week_start = 1), # Monday = 1
+    month_label = month(date, label = TRUE, abbr = TRUE)) %>%
+  # Aggregate by date (in case multiple activities per day)
+  group_by(date, week, weekday, month_label) %>%
+  summarise(
+    total_distance = sum(distance_num, na.rm = TRUE),
+    total_time = sum(time_seconds, na.rm = TRUE),
+    n_activities = n(),
+    .groups = "drop")
+
+# Create the calendar heatmap
+ggplot(activity_summary, aes(x = week, y = fct_rev(weekday), fill = total_distance)) +
+  geom_tile(color = "white", linewidth = 2) +
+  scale_fill_gradient(
+    low = "#F0F0F0",
+    high = "#FC4C02",  # Strava orange
+    name = "Distance",
+    na.value = "grey90"
+  ) +
+  scale_x_continuous(
+    breaks = activity_summary %>%
+      group_by(month_label) %>%
+      summarise(week = min(week)) %>%
+      pull(week),
+    labels = activity_summary %>%
+      group_by(month_label) %>%
+      summarise(week = min(week)) %>%
+      pull(month_label)
+  ) +
+  labs(
+    title = "2025 Year in Review",
+    subtitle = paste0(
+      "Total Activities: ", sum(activity_summary$n_activities), " | ",
+      "Total Distance: ", round(sum(activity_summary$total_distance), 1), " miles"
+    ),
+    x = NULL,
+    y = NULL
+  ) +
+  theme_minimal(base_size = 14) +
+  theme(
+    plot.title = element_text(face = "bold", size = 20, hjust = 0.5),
+    plot.subtitle = element_text(size = 12, hjust = 0.5, color = "grey40"),
+    axis.text.x = element_text(vjust = 0),
+    axis.text.y = element_text(hjust = 1),
+    panel.grid = element_blank(),
+    legend.position = "bottom",
+    legend.key.width = unit(2, "cm"),
+    plot.background = element_rect(fill = "white", color = NA),
+    plot.margin = margin(20, 20, 20, 20)
+  )
+
+# Optional: Add summary statistics
+cat("\n=== 2025 Activity Summary ===\n")
+cat("Total Activities:", sum(activity_summary$n_activities), "\n")
+cat("Total Distance:", round(sum(activity_summary$total_distance), 2), "units\n")
+cat("Total Time:", round(sum(activity_summary$total_time) / 3600, 1), "hours\n")
+cat("Average Distance per Activity:", 
+    round(sum(activity_summary$total_distance) / sum(activity_summary$n_activities), 2), 
+    "units\n")
+cat("Days Active:", nrow(activity_summary), "out of", 
+    as.numeric(max(activity_summary$date) - min(activity_summary$date) + 1), "days\n")
+```
+test 2
+```{r}
+
+# Load your data (assuming it's already loaded as kan_25_sf)
+# kan_25_sf <- st_read("your_file.gpkg")
+
+# Prepare the data with dates
+routes_data <- kan_25_sf %>%
+  mutate(
+    date = ymd(paste(year, month_day)),
+    month = month(date, label = TRUE),
+    day_of_year = yday(date),
+    route_id = row_number()
+  ) %>%
+  arrange(date)
+
+# Get bounding box for consistent map extent
+bbox <- st_bbox(routes_data)
+
+# Create static plot of all routes
+p_static <- ggplot() +
+  geom_sf(data = routes_data, 
+          aes(color = distance, group = route_id),
+          linewidth = 0.8, alpha = 0.6) +
+  scale_color_viridis_c(option = "plasma", name = "Distance") +
+  theme_void() +
+  theme(
+    plot.background = element_rect(fill = "black", color = NA),
+    panel.background = element_rect(fill = "black", color = NA),
+    legend.position = "bottom",
+    legend.title = element_text(color = "white"),
+    legend.text = element_text(color = "white"),
+    plot.title = element_text(color = "white", size = 20, 
+                              face = "bold", hjust = 0.5),
+    plot.subtitle = element_text(color = "white", size = 12, hjust = 0.5)
+  ) +
+  labs(
+    title = "2025 Walking Routes",
+    subtitle = paste0(nrow(routes_data), " activities")
+  )
+
+print(p_static)
+
+# Create animated version - routes appear chronologically
+p_animated <- ggplot() +
+  geom_sf(data = routes_data, 
+          aes(color = distance, group = route_id),
+          linewidth = 1, alpha = 0.7) +
+  scale_color_viridis_c(option = "plasma", name = "Distance") +
+  theme_void() +
+  theme(
+    plot.background = element_rect(fill = "black", color = NA),
+    panel.background = element_rect(fill = "black", color = NA),
+    legend.position = "bottom",
+    legend.title = element_text(color = "white", size = 12),
+    legend.text = element_text(color = "white", size = 10),
+    plot.title = element_text(color = "white", size = 24, 
+                              face = "bold", hjust = 0.5),
+    plot.subtitle = element_text(color = "white", size = 14, hjust = 0.5)
+  ) +
+  labs(
+    title = "2025 Walking Routes",
+    subtitle = "Date: {frame_time}"
+  ) +
+  transition_time(date) +
+  shadow_mark(alpha = 0.3, color = "grey70") +
+  enter_fade() +
+  ease_aes('linear')
+
+# Render the animation
+anim <- animate(
+  p_animated,
+  nframes = 200,
+  fps = 10,
+  width = 800,
+  height = 800,
+  renderer = gifski_renderer()
+)
+
+# Save the animation
+anim_save("strava_routes_2025.gif", animation = anim)
+
+cat("Animation saved as: strava_routes_2025.gif\n")
+
+# Alternative: Create a faceted plot by month
+p_monthly <- ggplot() +
+  geom_sf(data = routes_data, 
+          aes(color = distance),
+          linewidth = 0.5, alpha = 0.6) +
+  scale_color_viridis_c(option = "plasma", name = "Distance") +
+  facet_wrap(~month, ncol = 4) +
+  theme_void() +
+  theme(
+    plot.background = element_rect(fill = "black", color = NA),
+    panel.background = element_rect(fill = "black", color = NA),
+    strip.text = element_text(color = "white", size = 12, face = "bold"),
+    legend.position = "bottom",
+    legend.title = element_text(color = "white"),
+    legend.text = element_text(color = "white"),
+    plot.title = element_text(color = "white", size = 20, 
+                              face = "bold", hjust = 0.5)
+  ) +
+  labs(title = "2025 Walking Routes by Month")
+
+print(p_monthly)
+
+# Create a heatmap-style density visualization
+# Extract coordinates for density plot
+coords <- routes_data %>%
+  st_coordinates() %>%
+  as.data.frame()
+
+p_density <- ggplot(coords, aes(x = X, y = Y)) +
+  stat_density_2d(aes(fill = after_stat(density)), 
+                  geom = "raster", contour = FALSE) +
+  scale_fill_viridis_c(option = "inferno", name = "Activity\nDensity") +
+  coord_fixed() +
+  theme_void() +
+  theme(
+    plot.background = element_rect(fill = "black", color = NA),
+    panel.background = element_rect(fill = "black", color = NA),
+    legend.position = "right",
+    legend.title = element_text(color = "white"),
+    legend.text = element_text(color = "white"),
+    plot.title = element_text(color = "white", size = 20, 
+                              face = "bold", hjust = 0.5)
+  ) +
+  labs(title = "Activity Heatmap - Where I Walk Most")
+
+print(p_density)
+
+# Summary statistics
+cat("\n=== Route Summary ===\n")
+cat("Total Routes:", nrow(routes_data), "\n")
+cat("Total Distance:", round(sum(routes_data$distance, na.rm = TRUE), 2), "\n")
+cat("Date Range:", format(min(routes_data$date), "%B %d, %Y"), "to", 
+    format(max(routes_data$date), "%B %d, %Y"), "\n
+```
+
+
+
+
+
