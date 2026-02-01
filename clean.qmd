@@ -78,8 +78,7 @@ combined_tracks <- map_dfr(kan_25$activity_id, function(id) {
 kan_25_sf <- combined_tracks %>%
   left_join(kan_25, by = "activity_id") %>% 
   dplyr::select(-(2:11), -name) %>% 
-  filter(activity_name != "Castles Beach Walk",
-         activity_id != "15257571303")
+  filter(!(activity_id %in% c("15257571303", "15800418539", "15414751395", "15334394891", "15721170686", "14676019230", "14710402575", "13957070603", "13941898637")))
 
 mapview(kan_25_sf)
 ```
